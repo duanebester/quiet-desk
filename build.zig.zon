@@ -1,0 +1,13 @@
+.{
+    .name = .quiet_desk,
+    .version = "0.1.0",
+    .fingerprint = 0x58c5342ffd8a9f2b,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .gooey = .{
+            .url = "git+https://github.com/duanebester/gooey?ref=v0.6.9#7b5112fcbb1a3b6c03b92ce9ee1ffdf1dc20e3ed",
+            .hash = "gooey-0.6.9-uPBZ7gvJWgCBbBbLbtNcSeQrmCuoq103g5Kx1E8xbezy",
+        },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "LICENSE", "readme.md" },
+}

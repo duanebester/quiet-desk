@@ -18,7 +18,7 @@ pub const App = gooey.App(State, render, .{
     .height = 610,
     .min_width = 740,
     .min_height = 550,
-    .limits = .small,
+    .limits = if (ios) .iphone_standard else .small,
     .theme = &gooey.Theme.light,
     .keymap = gooey.keymaps.text_default ++ &[_]gooey.keymaps.Binding{
         .{
@@ -36,7 +36,9 @@ pub const App = gooey.App(State, render, .{
     .on_init = State.initialize,
 });
 
-const metal = builtin.os.tag == .macos;
+const ios = builtin.os.tag == .ios;
+// iOS shares the Metal renderer with macOS.
+const metal = builtin.os.tag == .macos or ios;
 const AddTask = struct {};
 const clock_key: gooey.Key = .{ .name = "clock" };
 const task_count_max: u8 = 16;
@@ -168,6 +170,8 @@ pub const State = struct {
     day: i64 = 0,
     view: View = .today,
     light: bool = true,
+    // Touch never hovers, so on iOS the active press steers the clock light.
+    touch_light: ?[2]f32 = null,
     draft: []const u8 = "",
     draft_too_long: bool = false,
     io: std.Io = undefined,
@@ -293,7 +297,7 @@ pub fn render(cx: *Cx) void {
         .direction = .row,
         .width = .{ .grow = 1 },
         .height = .{ .grow = 1 },
-        .padding = .all(11),
+        .padding = cx.safeArea().plus(.all(11)),
         .gap = 11,
         .background = .{ .rgba = .hex(0xe2edf2) },
     } }, .{
@@ -310,7 +314,7 @@ pub fn render(cx: *Cx) void {
         ui.box(.{ .style = .{ .width = .{ .grow = 1 }, .height = .{ .grow = 1 }, .gap = 6 } }, .{
             Toolbar{},
             ui.box(.{ .style = .{
-                .direction = .row,
+                .direction = if (ios) .column else .row,
                 .width = .{ .grow = 1 },
                 .height = .{ .grow = 1 },
                 .gap = 8,
@@ -539,6 +543,7 @@ const Clock = struct {
         });
         cx.render(ui.box(.{
             .key = clock_key,
+            .on_pointer_drag = if (ios) cx.on(clock_touch, .{ .arg = cx.id(clock_key) }) else null,
             .style = .{
                 .direction = .row,
                 .width = .{ .grow = 1 },
@@ -568,8 +573,24 @@ const Clock = struct {
     }
 };
 
+fn clock_touch(state: *State, id: gooey.ElementId, effects: *gooey.Effects) void {
+    const pointer = effects.pointerDrag() orelse return;
+    if (pointer.phase == .end or pointer.phase == .cancel) {
+        state.touch_light = null;
+        return;
+    }
+    const bounds = effects.bounds(id) orelse return;
+    assert(bounds.width > 0);
+    assert(bounds.height > 0);
+    state.touch_light = .{
+        std.math.clamp((pointer.x - bounds.x) / bounds.width, 0, 1),
+        std.math.clamp((pointer.y - bounds.y) / bounds.height, 0, 1),
+    };
+}
+
 fn clock_light(cx: *Cx) [2]f32 {
     const rest: [2]f32 = .{ 0.29, 0.33 };
+    if (ios) return cx.state(State).touch_light orelse rest;
     const id = cx.id(clock_key);
     if (!cx.hovered(id)) return rest;
     const pointer = cx.pointerPosition() orelse return rest;

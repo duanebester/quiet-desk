@@ -9,5 +9,5 @@
             .hash = "gooey-0.6.9-uPBZ7gvJWgCBbBbLbtNcSeQrmCuoq103g5Kx1E8xbezy",
         },
     },
-    .paths = .{ "build.zig", "build.zig.zon", "src", "LICENSE", "readme.md" },
+    .paths = .{ "build.zig", "build.zig.zon", "build", "src", "LICENSE", "readme.md" },
 }

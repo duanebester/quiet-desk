@@ -3,9 +3,10 @@
 A glass desk planner built with [Gooey](https://github.com/duanebester/gooey). It shows the
 local time on a live clock, a week strip, and a task list for each day.
 
-![Quiet Desk on macOS](docs/screenshot.png)
-
-<img src="docs/screenshot-ios.png" alt="Quiet Desk on the iPhone Simulator" width="300">
+<p>
+  <img src="docs/screenshot.png" alt="Quiet Desk on macOS" height="420">
+  <img src="docs/screenshot-ios.png" alt="Quiet Desk on the iPhone Simulator" height="420">
+</p>
 
 On macOS the clock and the icon rail use a Metal glass shader whose light follows the pointer;
 the toolbar's Light button turns it off. Linux Wayland draws the same layout with static fills.

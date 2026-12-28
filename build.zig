@@ -25,6 +25,9 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+    if (target.result.os.tag == .macos) {
+        executable.root_module.addImport("objc", gooey_dependency.module("objc"));
+    }
     b.installArtifact(executable);
 
     const run = b.addRunArtifact(executable);

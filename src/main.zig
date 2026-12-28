@@ -14,24 +14,12 @@ pub const main = App.main;
 pub const App = gooey.App(State, render, .{
     .title = "Quiet Desk",
     .title_bar = .hidden,
-    .width = 920,
-    .height = 610,
-    .min_width = 740,
-    .min_height = 550,
-    .limits = if (ios) .iphone_standard else .small,
-    .theme = &gooey.Theme.light,
-    .keymap = gooey.keymaps.text_default ++ &[_]gooey.keymaps.Binding{
-        .{
-            .keys = "enter",
-            .action = ui.action(AddTask),
-            .key_context = gooey.keymaps.context_input,
-        },
-        .{
-            .keys = "numpadenter",
-            .action = ui.action(AddTask),
-            .key_context = gooey.keymaps.context_input,
-        },
-    },
+    .width = 970,
+    .height = 632,
+    .min_width = 790,
+    .min_height = 590,
+    .limits = limits,
+    .theme = &midnight,
     .shaders = if (metal) &.{Glass} else &.{},
     .on_init = State.initialize,
 });
@@ -39,16 +27,23 @@ pub const App = gooey.App(State, render, .{
 const ios = builtin.os.tag == .ios;
 // iOS shares the Metal renderer with macOS.
 const metal = builtin.os.tag == .macos or ios;
-const AddTask = struct {};
+const limits: gooey.ResourceLimits = if (ios) .iphone_standard else .small;
+const midnight = blk: {
+    var theme = gooey.Theme.dark;
+    theme.surface = .hex(0x161c32);
+    theme.accent = accent;
+    theme.text = ink;
+    theme.subtext = muted;
+    break :blk theme;
+};
 const clock_key: gooey.Key = .{ .name = "clock" };
 const task_count_max: u8 = 16;
 const task_bytes_max: u8 = 128;
 
-// One window, at most 16 task rows with 2 KiB of text storage, six navigation
-// buttons and seven day cells. The .small profile caps layout, glyphs, SVGs and
-// framebuffer size. At most three shader quads (backdrop, rail and clock), with
-// 80 parameter bytes and no texture samples. The backdrop covers at most one
-// framebuffer (3840×2160), and the rail and clock only cover their own bounds.
+// One window, 16 task rows (2 KiB), three views and seven days. Five shader quads
+// use 80 parameter bytes: one backdrop, two disjoint panels, a dock and a dial.
+// At most three layers per pixel within the profile's framebuffer, no textures or
+// intermediate render targets. Three reflections track at 16 ms only during hover or fade.
 const Glass = gooey.Shader(.{
     .name = "quiet_desk_glass",
     .Params = extern struct {
@@ -172,7 +167,10 @@ pub const State = struct {
     light: bool = true,
     // Touch never hovers, so on iOS the active press steers the clock light.
     touch_light: ?[2]f32 = null,
-    draft: []const u8 = "",
+    planner: Reflection = .{},
+    tasks_light: Reflection = .{},
+    dock: Reflection = .{},
+    draft: gooey.TextBuffer(limits.text.input.bytes_max) = .{},
     draft_too_long: bool = false,
     io: std.Io = undefined,
     local: LocalTime = undefined,
@@ -181,6 +179,7 @@ pub const State = struct {
     week_dates: [weekdays.len]Date = undefined,
 
     fn initialize(self: *State, init: gooey.Init, _: *gooey.Effects) void {
+        if (builtin.os.tag == .macos) install_backdrop();
         // Let libc load the system timezone before entering the event loop.
         tzset();
         self.io = init.io;
@@ -191,7 +190,11 @@ pub const State = struct {
 
     fn reset(self: *State) void {
         assert(self.epoch_seconds != null);
-        self.* = .{ .io = self.io, .local = self.local, .epoch_seconds = self.epoch_seconds };
+        self.tasks = @splat(.{});
+        self.count = 0;
+        self.view = .today;
+        self.draft.clear();
+        self.draft_too_long = false;
         self.day = self.local.day;
         self.append("Review the dashboard layout");
         self.append("Send the design notes");
@@ -243,11 +246,11 @@ pub const State = struct {
     fn add(self: *State) void {
         assert(self.count <= task_count_max);
         if (self.view == .done or self.count == task_count_max) return;
-        const text = std.mem.trim(u8, self.draft, " \t\n\r");
+        const text = std.mem.trim(u8, self.draft.text(), " \t\n\r");
         self.draft_too_long = task_bytes_max < text.len;
         if (self.draft_too_long or text.len == 0) return;
         self.append(text);
-        self.draft = "";
+        self.draft.clear();
     }
 
     fn select_view(self: *State, view: View) void {
@@ -280,11 +283,53 @@ pub const State = struct {
     }
 };
 
-const ink: Color = .hex(0x151e33);
-const muted: Color = .hex(0x435763);
-const white: Color = .hex(0xf6fbfe);
-const frost: Color = .hex(0xe9f2f7);
-const edge: ui.Border = .{ .color = .{ .rgba = .hex(0xf5fbff) } };
+extern var NSApp: ?*anyopaque;
+
+fn install_backdrop() void {
+    // Gooey orders our only window front before on_init. A headless run has none.
+    const objc = @import("objc");
+    const app = objc.Object.fromId(NSApp orelse return);
+    const windows = app.msgSend(objc.Object, "orderedWindows", .{});
+    const window = windows.msgSend(objc.Object, "firstObject", .{});
+    if (window.value == null) return;
+    const view = window.msgSend(objc.Object, "contentView", .{});
+    assert(view.value != null);
+    const Rect = extern struct { x: f64, y: f64, width: f64, height: f64 };
+    const bounds = view.msgSend(Rect, "bounds", .{});
+    assert(bounds.width > 0);
+    assert(bounds.height > 0);
+
+    const effect = objc.getClass("NSVisualEffectView") orelse return;
+    const backdrop = effect.msgSend(objc.Object, "alloc", .{})
+        .msgSend(objc.Object, "initWithFrame:", .{bounds});
+    if (backdrop.value == null) return;
+    defer backdrop.release();
+
+    const hud_window: c_long = 13;
+    const behind_window: c_long = 0;
+    const active: c_long = 1;
+    backdrop.msgSend(void, "setMaterial:", .{hud_window});
+    backdrop.msgSend(void, "setBlendingMode:", .{behind_window});
+    backdrop.msgSend(void, "setState:", .{active});
+
+    // Only fade the Metal content. Fading the window would reveal the unblurred desktop.
+    // Gooey retains its input view until shutdown, including while it changes parents.
+    const sizable_width_and_height: c_ulong = 2 | 16;
+    window.msgSend(void, "setContentView:", .{backdrop});
+    view.msgSend(void, "setAutoresizingMask:", .{sizable_width_and_height});
+    view.msgSend(void, "setFrame:", .{backdrop.msgSend(Rect, "bounds", .{})});
+    view.msgSend(void, "setAlphaValue:", .{@as(f64, 0.90)});
+    backdrop.msgSend(void, "addSubview:", .{view});
+    const focused = window.msgSend(bool, "makeFirstResponder:", .{view});
+    assert(focused);
+}
+
+const ink: Color = .hex(0xf3f5ff);
+const muted: Color = .hex(0xb1bbd9);
+const accent: Color = .hex(0x93e4ff);
+const hover: Color = .hex(0x384567);
+const frost: Color = .hex(0x212b47);
+const edge: ui.Border = .{ .color = .{ .rgba = .hex(0xadc3ff26) } };
 const heading_text: ui.Text = .{ .size = 21, .weight = .semibold, .color = .{ .rgba = ink } };
 const small_text: ui.Text = .{ .size = 13, .color = .{ .rgba = muted } };
 const spacer = ui.box(.{ .style = .{ .width = .{ .grow = 1 } } }, .{});
@@ -294,54 +339,35 @@ pub fn render(cx: *Cx) void {
     cx.requestRenderAfter(state.update_clock());
     state.update_week();
     cx.render(ui.box(.{ .style = .{
-        .direction = .row,
-        .width = .{ .grow = 1 },
-        .height = .{ .grow = 1 },
-        .padding = cx.safeArea().plus(.all(11)),
-        .gap = 11,
-        .background = .{ .rgba = .hex(0xe2edf2) },
+        .width = .fill,
+        .height = .fill,
+        .padding = cx.safeArea().plus(.all(if (ios) 12 else 24)),
+        .gap = if (ios) 12 else 22,
+        .background = if (metal) null else .{ .rgba = .hex(0x0b1021) },
+        .fill = glass_fill(state, .sky, &.{}),
     } }, .{
-        ui.box(.{ .key = .{ .name = "rail" }, .style = .{
-            .width = .{ .fixed = 58 },
-            .height = .{ .grow = 1 },
-            .padding = .all(5),
-            .gap = 8,
-            .corner_radius = .all(16),
-            .border = edge,
-            .background = if (metal) null else .{ .rgba = .hex(0xf0f9fc) },
-            .fill = glass_fill(state.light, .rail, .{ 0.12, 0.10 }),
-        } }, .{Nav{ .rail = true }}),
-        ui.box(.{ .style = .{ .width = .{ .grow = 1 }, .height = .{ .grow = 1 }, .gap = 6 } }, .{
-            Toolbar{},
-            ui.box(.{ .style = .{
-                .direction = if (ios) .column else .row,
-                .width = .{ .grow = 1 },
-                .height = .{ .grow = 1 },
-                .gap = 8,
-            } }, .{ Planner{}, Tasks{} }),
-            ui.box(.{ .style = .{
-                .direction = .row,
-                .width = .{ .grow = 1 },
-                .alignment = .center_cross,
-            } }, .{
-                ui.text("Local time · Sample tasks", small_text),
-                spacer,
-                TextButton{ .key = "reset", .label = "Reset", .click = cx.on(State.reset, .{}) },
-            }),
-        }),
+        Toolbar{},
+        ui.box(.{ .style = .{
+            .direction = if (ios) .column else .row,
+            .width = .fill,
+            .height = .fill,
+            .gap = if (ios) 12 else 18,
+        } }, .{ Planner{}, Tasks{} }),
+        if (ios) Nav{} else null,
     }));
 }
 
-const Surface = enum(u32) { clock, rail };
+const Surface = enum(u32) { sky, panel, dock, dial };
 
-fn glass_fill(enabled: bool, surface: Surface, light: [2]f32) ?ui.Fill {
+fn glass_fill(state: *const State, surface: Surface, reflection: *const Reflection) ?ui.Fill {
+    const light = reflection.position;
     assert(0 <= light[0] and light[0] <= 1);
     assert(0 <= light[1] and light[1] <= 1);
     if (!metal) return null;
     return Glass.fill(.{
         .light_x = light[0],
         .light_y = light[1],
-        .level = if (enabled) 1 else 0,
+        .level = if (state.light) 0.35 + 0.65 * reflection.strength else 0,
         .surface = @backingInt(surface),
     });
 }
@@ -349,32 +375,38 @@ fn glass_fill(enabled: bool, surface: Surface, light: [2]f32) ?ui.Fill {
 const Toolbar = struct {
     pub fn render(_: Toolbar, cx: *Cx) void {
         const state = cx.state(State);
-        cx.render(ui.box(.{ .style = .{
-            .direction = .row,
-            .width = .{ .grow = 1 },
-            .height = .{ .fixed = 39 },
-            .padding = .{ .left = 16, .right = 10 },
-            .alignment = .center_cross,
-            .gap = 6,
-        } }, .{
-            ui.text("Floor", small_text),
-            ui.text("Main", .{ .size = 14, .weight = .semibold, .color = .{ .rgba = ink } }),
+        cx.render(ui.row(.{ .width = .fill, .alignment = .center_cross, .gap = 9 }, .{
+            icon(Lucide.orbit, &accent, 25),
+            ui.text("Quiet Desk", .{ .size = 19, .weight = .semibold }),
+            if (!ios) spacer else null,
+            if (!ios) Nav{} else null,
             spacer,
-            if (metal) TextButton{
+            if (metal) IconButton{
                 .key = "light",
-                .label = if (state.light) "Light on" else "Light off",
+                .label = if (state.light) "Dim lights" else "Lights on",
+                .glyph = if (state.light)
+                    icon(Lucide.sun, &accent, 21)
+                else
+                    icon(Lucide.moon, &muted, 21),
                 .click = cx.on(State.toggle_light, .{}),
             } else null,
+            IconButton{
+                .key = "reset",
+                .label = "Reset",
+                .glyph = icon(Lucide.rotate_ccw, &muted, 18),
+                .click = cx.on(State.reset, .{}),
+            },
         }));
     }
 };
 
-const TextButton = struct {
+const IconButton = struct {
     key: []const u8,
     label: []const u8,
+    glyph: ui.Paint(Color),
     click: gooey.Handler,
 
-    pub fn render(self: TextButton, cx: *Cx) void {
+    pub fn render(self: IconButton, cx: *Cx) void {
         assert(self.label.len != 0);
         const key: gooey.Key = .{ .name = self.key };
         cx.render(ui.box(.{
@@ -384,31 +416,49 @@ const TextButton = struct {
             .a11y = .{ .role = .button, .label = self.label },
             .style = .{
                 .alignment = .center,
-                .height = .{ .fixed = 28 },
+                .height = .{ .fixed = 40 },
                 .padding = .{ .left = 8, .right = 8 },
                 .corner_radius = .all(7),
                 .cursor = .pointer,
-                .background = if (cx.hovered(cx.id(key))) .{ .rgba = white } else null,
+                .background = if (cx.hovered(cx.id(key))) .{ .rgba = hover } else null,
             },
-        }, .{ui.text(self.label, small_text)}));
+        }, .{self.glyph}));
     }
 };
 
 const Nav = struct {
-    rail: bool,
-
-    pub fn render(self: Nav, cx: *Cx) void {
-        self.item(cx, .today, "Today", Lucide.calendar);
-        self.item(cx, .upcoming, "Upcoming", Lucide.clock);
-        self.item(cx, .done, "Done", Lucide.circle_check);
+    pub fn render(_: Nav, cx: *Cx) void {
+        const state = cx.state(State);
+        const key: gooey.Key = .{ .name = "dock" };
+        state.dock.update(cx, key, null);
+        cx.render(ui.box(.{ .key = key, .style = .{
+            .direction = .row,
+            .width = if (ios) .fill else .{ .fixed = 360 },
+            .padding = .all(5),
+            .corner_radius = .all(24),
+            .fill = glass_fill(state, .dock, &state.dock),
+            .background = if (metal) null else .{ .rgba = frost },
+        } }, .{
+            Tab{ .view = .today, .label = "Today", .path = Lucide.calendar },
+            Tab{ .view = .upcoming, .label = "Upcoming", .path = Lucide.clock },
+            Tab{ .view = .done, .label = "Done", .path = Lucide.circle_check },
+        }));
     }
+};
 
-    fn item(self: Nav, cx: *Cx, view: View, label: []const u8, comptime path: []const u8) void {
+const Tab = struct {
+    view: View,
+    label: []const u8,
+    path: [:0]const u8,
+
+    pub fn render(self: Tab, cx: *Cx) void {
+        const view = self.view;
+        const label = self.label;
         const key: gooey.Key = .{ .index = @backingInt(view) };
         const active = cx.state(State).view == view;
-        const color = if (self.rail and active) &white else &ink;
+        const color = if (active) &accent else &muted;
         const hovered = cx.hovered(cx.id(key));
-        const fill = if (self.rail and active) ink else if (active or hovered) white else null;
+        const fill: ?Color = if (active) .hex(0x324971) else if (hovered) hover else null;
         cx.render(ui.box(.{
             .key = key,
             .focusable = true,
@@ -416,20 +466,17 @@ const Nav = struct {
             .a11y = .{ .role = .button, .label = label, .selected = active },
             .style = .{
                 .direction = .row,
-                .alignment = if (self.rail) .center else .center_cross,
-                .width = .{ .grow = 1 },
-                .height = .{ .fixed = if (self.rail) 47 else 34 },
-                .padding = if (self.rail) .zero else .{ .left = 9, .right = 9 },
-                .corner_radius = .all(if (self.rail) 12 else 9),
+                .alignment = .center,
+                .width = .fill,
+                .height = .{ .fixed = 38 },
+                .corner_radius = .all(19),
                 .background = if (fill) |value| .{ .rgba = value } else null,
                 .cursor = .pointer,
                 .gap = 8,
             },
         }, .{
-            icon(path, color, if (self.rail) 23 else 18),
-            if (!self.rail) ui.text(label, small_text) else null,
-            if (!self.rail and active) spacer else null,
-            if (!self.rail and active) icon(Lucide.chevron_right, &muted, 14) else null,
+            components.Icon{ .path = self.path, .color = if (active) .accent else .subtext },
+            ui.text(label, .{ .size = 13, .color = .{ .rgba = color.* } }),
         }));
     }
 };
@@ -447,15 +494,18 @@ fn icon(comptime path: []const u8, color: *const Color, size: f32) ui.Paint(Colo
     }.paint, .{ .width = .{ .fixed = size }, .height = .{ .fixed = size } });
 }
 
-const panel_style: ui.Style = .{
-    .width = .{ .grow = 1 },
-    .height = .{ .grow = 1 },
-    .padding = .all(16),
-    .gap = 11,
-    .corner_radius = .all(20),
-    .background = .{ .rgba = .hex(0xd4e3ea) },
-    .border = .{ .color = .{ .rgba = .hex(0xe8f1f5) } },
-};
+fn panel_style(state: *const State, reflection: *const Reflection) ui.Style {
+    return .{
+        .width = .fill,
+        .height = .fill,
+        .padding = .all(if (ios) 16 else 24),
+        .gap = if (ios) 10 else 16,
+        .corner_radius = .all(24),
+        .background = if (metal) null else .{ .rgba = .hex(0x141c30) },
+        .fill = glass_fill(state, .panel, reflection),
+        .shadow = .{ .blur = 20, .offset_y = 7, .color = .{ .rgba = .hex(0x01031455) } },
+    };
+}
 
 const Planner = struct {
     pub fn render(_: Planner, cx: *Cx) void {
@@ -465,12 +515,11 @@ const Planner = struct {
         const heading = format_label(&heading_bytes, "{s} {d}", .{
             months[date.month], date.year,
         });
-        cx.render(ui.box(.{ .style = panel_style }, .{
-            ui.text("Planner", heading_text),
-            ui.box(.{ .key = .{ .name = "planner views" }, .style = .{
-                .width = .{ .grow = 1 },
-                .gap = 3,
-            } }, .{Nav{ .rail = false }}),
+        const key: gooey.Key = .{ .name = "planner" };
+        state.planner.update(cx, key, state.touch_light);
+        var style = panel_style(state, &state.planner);
+        if (ios) style.height = .fit;
+        cx.render(ui.box(.{ .key = key, .style = style }, .{
             Clock{},
             ui.text(heading, small_text),
             ui.box(.{ .key = .{ .name = "week" }, .style = .{
@@ -478,7 +527,7 @@ const Planner = struct {
                 .width = .{ .grow = 1 },
                 .padding = .all(5),
                 .gap = 2,
-                .background = .{ .rgba = frost },
+                .background = .{ .rgba = .hex(0x090f2166) },
                 .corner_radius = .all(13),
                 .border = edge,
             } }, .{Week{}}),
@@ -501,7 +550,11 @@ const Week = struct {
                 .key = key,
                 .focusable = true,
                 .on_click = cx.on(State.select_day, .{ .arg = day }),
-                .a11y = .{ .role = .button, .label = date.label(day, &label_bytes), .selected = active },
+                .a11y = .{
+                    .role = .button,
+                    .label = date.label(day, &label_bytes),
+                    .selected = active,
+                },
                 .style = .{
                     .width = .{ .grow = 1 },
                     .height = .{ .fixed = 46 },
@@ -509,19 +562,19 @@ const Week = struct {
                     .gap = 1,
                     .corner_radius = .all(8),
                     .cursor = .pointer,
-                    .background = if (active) .{ .rgba = ink } else if (cx.hovered(cx.id(key)))
-                        .{ .rgba = white }
+                    .background = if (active) .{ .rgba = accent } else if (cx.hovered(cx.id(key)))
+                        .{ .rgba = hover }
                     else
                         null,
                 },
             }, .{
                 ui.text(weekday, .{
                     .size = 11,
-                    .color = .{ .rgba = if (active) white else muted },
+                    .color = .{ .rgba = if (active) frost else muted },
                 }),
                 ui.text(format_label(&number_bytes, "{d}", .{date.day}), .{
                     .size = 14,
-                    .color = .{ .rgba = if (active) white else ink },
+                    .color = .{ .rgba = if (active) frost else ink },
                 }),
             }));
         }
@@ -535,38 +588,37 @@ const Clock = struct {
         var time_bytes: [10]u8 = undefined;
         var date_bytes: [32]u8 = undefined;
         const hour = (time.hour + 11) % 12 + 1;
-        const digital = format_label(&time_bytes, "{d}:{d:0>2}{s}", .{
-            hour, time.minute, if (time.hour < 12) "am" else "pm",
+        const digital = format_label(&time_bytes, "{d}:{d:0>2} {s}", .{
+            hour, time.minute, if (time.hour < 12) "AM" else "PM",
         });
         const date = format_label(&date_bytes, "{s}, {d} {s}", .{
             weekdays[weekday_index(time.day)], time.date.day, months[time.date.month][0..3],
         });
+        const diameter: ui.Sizing = .{ .fixed = if (ios) 118 else 210 };
         cx.render(ui.box(.{
             .key = clock_key,
             .on_pointer_drag = if (ios) cx.on(clock_touch, .{ .arg = cx.id(clock_key) }) else null,
             .style = .{
-                .direction = .row,
-                .width = .{ .grow = 1 },
-                .height = .{ .fixed = 133 },
-                .padding = .all(12),
-                .alignment = .center_cross,
-                .gap = 14,
-                .corner_radius = .all(18),
-                .border = edge,
-                .shadow = .{ .blur = 16, .offset_y = 1, .color = .{ .rgba = .hex(0xa6bbc829) } },
-                .background = if (metal) null else .{ .rgba = frost },
-                .fill = glass_fill(state.light, .clock, if (metal and state.light)
-                    clock_light(cx)
-                else
-                    .{ 0.29, 0.33 }),
+                .direction = if (ios) .row else .column,
+                .width = .fill,
+                .height = if (ios) .fit else .fill,
+                .alignment = .center,
+                .gap = 18,
             },
         }, .{
-            ui.paint(LocalTime, time, paint_clock, .{
-                .width = .{ .fixed = 105 },
-                .height = .{ .fixed = 105 },
-            }),
-            ui.box(.{ .style = .{ .gap = 3 } }, .{
-                ui.text(digital, .{ .size = 27, .weight = .semibold, .color = .{ .rgba = ink } }),
+            ui.column(.{
+                .width = diameter,
+                .height = diameter,
+                .corner_radius = .all(if (ios) 59 else 105),
+                .fill = glass_fill(state, .dial, &state.planner),
+                .background = if (metal) null else .{ .rgba = frost },
+                .shadow = .{ .blur = 22, .offset_y = 8, .color = .{ .rgba = .hex(0x01051999) } },
+            }, .{ui.paint(LocalTime, time, paint_clock, .{
+                .width = diameter,
+                .height = diameter,
+            })}),
+            ui.column(.{ .gap = 4, .alignment = .center }, .{
+                ui.text(digital, .{ .size = if (ios) 25 else 32, .weight = .semibold }),
                 ui.text(date, small_text),
             }),
         }));
@@ -588,17 +640,51 @@ fn clock_touch(state: *State, id: gooey.ElementId, effects: *gooey.Effects) void
     };
 }
 
-fn clock_light(cx: *Cx) [2]f32 {
-    const rest: [2]f32 = .{ 0.29, 0.33 };
-    if (ios) return cx.state(State).touch_light orelse rest;
-    const id = cx.id(clock_key);
-    if (!cx.hovered(id)) return rest;
-    const pointer = cx.pointerPosition() orelse return rest;
-    const bounds = cx.bounds(id) orelse return rest;
+const Reflection = struct {
+    position: [2]f32 = .{ 0.24, 0.16 },
+    strength: f32 = 0,
+    last_ns: ?u64 = null,
+
+    fn update(self: *Reflection, cx: *Cx, key: gooey.Key, touch: ?[2]f32) void {
+        if (!metal or !cx.state(State).light) {
+            self.* = .{};
+            return;
+        }
+        const target = if (ios) touch else hover_position(cx, cx.id(key));
+        if (target == null and self.last_ns == null) return;
+
+        // Start at the entry point and fade in. On exit, fade in place rather than
+        // dragging a visible reflection back across the pane to its resting position.
+        const now = cx.now();
+        const previous = self.last_ns orelse now;
+        assert(previous <= now);
+        const elapsed_ns: f32 = @floatFromInt(now - previous);
+        const follow = 1 - @exp2(-elapsed_ns / (55 * std.time.ns_per_ms));
+        assert(follow >= 0);
+        assert(follow <= 1);
+        if (target) |point| {
+            if (self.last_ns == null) self.position = point;
+            for (&self.position, point) |*value, goal| value.* += (goal - value.*) * follow;
+            self.strength += (1 - self.strength) * follow;
+        } else {
+            self.strength *= 1 - follow;
+            if (self.strength < 0.005) {
+                self.* = .{};
+                return;
+            }
+        }
+        self.last_ns = now;
+        // Movement within the same hit target need not invalidate the frame.
+        cx.requestRenderAfter(16);
+    }
+};
+
+fn hover_position(cx: *Cx, id: gooey.ElementId) ?[2]f32 {
+    if (!cx.hovered(id)) return null;
+    const pointer = cx.pointerPosition() orelse return null;
+    const bounds = cx.bounds(id) orelse return null;
     assert(bounds.width > 0);
     assert(bounds.height > 0);
-    // Pointer movement inside one hit target does not otherwise invalidate the frame.
-    cx.requestRenderAfter(16);
     return .{
         std.math.clamp((pointer.x - bounds.x) / bounds.width, 0, 1),
         std.math.clamp((pointer.y - bounds.y) / bounds.height, 0, 1),
@@ -620,10 +706,10 @@ fn paint_clock(time: *const LocalTime, painter: *ui.Painter) void {
     assert(bounds.width == bounds.height);
     assert(bounds.width > 0);
     const center = [2]f32{ bounds.x + bounds.width * 0.5, bounds.y + bounds.height * 0.5 };
-    const radius = bounds.width * 0.44;
-    const tick_color: Color = .hex(0x9aafbf);
+    const radius = bounds.width * 0.416;
+    const tick_color: Color = .hex(0x798bab);
     for (clock_ticks, 0..) |direction, tick| {
-        const length: f32 = if (tick % 5 == 0) 4.5 else 1.8;
+        const length: f32 = radius * @as(f32, if (tick % 5 == 0) 0.105 else 0.04);
         const x, const y = direction;
         painter.line(
             .{ center[0] + radius * x, center[1] + radius * y },
@@ -635,10 +721,11 @@ fn paint_clock(time: *const LocalTime, painter: *ui.Painter) void {
     const seconds: f32 = @floatFromInt(time.second);
     const minutes: f32 = @as(f32, @floatFromInt(time.minute)) + seconds / 60;
     const hours: f32 = @as(f32, @floatFromInt(time.hour % 12)) + minutes / 60;
-    painter.line(center, hand_tip(&center, radius * 0.65, hours / 12), 1.6, ink);
-    painter.line(center, hand_tip(&center, radius * 0.83, minutes / 60), 1.4, ink);
-    painter.line(center, hand_tip(&center, radius * 0.86, seconds / 60), 0.9, tick_color);
-    painter.circle(center, 3.4, ink);
+    painter.line(center, hand_tip(&center, radius * 0.56, hours / 12), radius * 0.055, ink);
+    painter.line(center, hand_tip(&center, radius * 0.81, minutes / 60), radius * 0.032, ink);
+    painter.line(center, hand_tip(&center, radius * 0.93, seconds / 60), 1.2, accent);
+    painter.circle(center, 4, accent);
+    painter.circle(center, 2, frost);
 }
 
 fn hand_tip(center: *const [2]f32, radius: f32, turns: f32) [2]f32 {
@@ -668,13 +755,15 @@ const Tasks = struct {
             "Today’s list"
         else
             state.week_dates[weekday_index(day)].label(day, &group_bytes);
-        cx.render(ui.box(.{ .style = panel_style }, .{
+        const key: gooey.Key = .{ .name = "tasks" };
+        state.tasks_light.update(cx, key, null);
+        cx.render(ui.box(.{ .key = key, .style = panel_style(state, &state.tasks_light) }, .{
             ui.box(.{ .style = .{
                 .direction = .row,
                 .width = .{ .grow = 1 },
                 .alignment = .center_cross,
             } }, .{
-                ui.text("Tasks", heading_text), spacer,
+                ui.text(group, heading_text), spacer,
                 ui.box(.{ .style = .{
                     .background = .{ .rgba = frost },
                     .corner_radius = .all(13),
@@ -686,7 +775,6 @@ const Tasks = struct {
                 ui.text("Sample list is full", small_text)
             else
                 null,
-            ui.text(group, small_text),
             if (counts.visible == 0) ui.text(
                 if (done) "No completed tasks yet." else "Nothing planned for this day.",
                 small_text,
@@ -695,7 +783,8 @@ const Tasks = struct {
                 .width = .{ .grow = 1 },
                 .height = .{ .grow = 1 },
                 .gap = 6,
-                .scroll = .{},
+                .scroll = .{ .x = false, .y = true },
+                .padding = .{ .right = 10 },
             } }, .{TaskRows{}}) else null,
         }));
     }
@@ -718,10 +807,7 @@ const Composer = struct {
     pub fn render(_: Composer, cx: *Cx) void {
         const state = cx.state(State);
         const add = cx.on(State.add, .{});
-        cx.render(ui.box(.{
-            .actions = &.{.{ .action = ui.action(AddTask), .handler = add }},
-            .style = .{ .width = .{ .grow = 1 }, .gap = 4 },
-        }, .{
+        cx.render(ui.column(.{ .width = .fill, .gap = 4 }, .{
             ui.box(.{ .style = .{
                 .direction = .row,
                 .width = .{ .grow = 1 },
@@ -730,12 +816,13 @@ const Composer = struct {
             } }, .{
                 components.TextInput{
                     .key = "new task",
-                    .bind = &state.draft,
+                    .bind = state.draft.binding(cx),
+                    .on_submit = add,
                     .placeholder = "Add a task…",
                     .accessible_name = "New task",
                     .width = null,
                     .padding = 8,
-                    .border_color = .hex(0xf5fbff),
+                    .border_color = .hex(0x485776),
                 },
                 ui.box(.{
                     .key = .{ .name = "add" },
@@ -746,11 +833,11 @@ const Composer = struct {
                         .width = .{ .fixed = 34 },
                         .height = .{ .fixed = 34 },
                         .alignment = .center,
-                        .background = .{ .rgba = frost },
+                        .background = .{ .rgba = accent },
                         .corner_radius = .all(8),
                         .cursor = .pointer,
                     },
-                }, .{icon(Lucide.plus, &ink, 19)}),
+                }, .{icon(Lucide.plus, &frost, 19)}),
             }),
             if (state.draft_too_long)
                 ui.text("Task is too long (128 UTF-8 bytes max).", small_text)
@@ -776,18 +863,18 @@ const TaskRows = struct {
                 .style = .{
                     .direction = .row,
                     .width = .{ .grow = 1 },
-                    .height = .{ .fixed = 42 },
+                    .height = .{ .fixed = 50 },
                     .alignment = .center_cross,
                     .padding = .{ .left = 10, .right = 10 },
                     .gap = 9,
-                    .background = .{ .rgba = if (cx.hovered(cx.id(key))) white else frost },
+                    .background = .{ .rgba = if (cx.hovered(cx.id(key))) hover else frost },
                     .corner_radius = .all(9),
                     .border = edge,
                     .cursor = .pointer,
                 },
             }, .{
                 if (task.done)
-                    icon(Lucide.circle_check, &muted, 17)
+                    icon(Lucide.circle_check, &accent, 17)
                 else
                     icon(Lucide.circle, &muted, 17),
                 ui.box(.{ .style = .{ .width = .{ .grow = 1 } } }, .{ui.rich(&.{.{

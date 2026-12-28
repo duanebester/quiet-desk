@@ -51,6 +51,7 @@ fn buildOptionsModule(b: *std.Build) *std.Build.Module {
     options.addOption(WindowsRenderer, "windows_renderer", .vulkan);
     options.addOption(FrameTrace, "frame_trace", .off);
     options.addOption(u32, "frame_trace_seconds", 30);
+    options.addOption(bool, "gpu_timing", false);
     options.addOption([]const u8, "eve_device", "/dev/spidev1.0");
     options.addOption(u32, "eve_spi_hz", 10_000_000);
     return options.createModule();
@@ -183,8 +184,9 @@ fn addDeviceArg(run: *std.Build.Step.Run, device: ?[]const u8) void {
 /// AppKit's place is taken by UIKit; ImageIO is linked directly because UIKit does not
 /// re-export it the way AppKit does on macOS.
 const frameworks = [_][]const u8{
-    "UIKit",    "Foundation", "Metal",        "QuartzCore",
-    "CoreText", "ImageIO",    "CoreGraphics", "CoreFoundation",
+    "UIKit",     "Foundation", "Metal",        "QuartzCore",
+    "CoreText",  "ImageIO",    "CoreGraphics", "CoreFoundation",
+    "CoreVideo", "CoreMedia",  "AVFoundation",
 };
 
 /// The app's root module and its gooey, components, and charts imports, for iOS.
